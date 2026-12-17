@@ -3,6 +3,7 @@ package azure_event_hubs
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 
@@ -97,7 +98,20 @@ type Component struct {
 	handler loki.LogsReceiver
 
 	mut    sync.Mutex
-	target *kt.TargetSyncer
+	target targetSyncer
+}
+
+type targetSyncer interface {
+	Stop() error
+}
+
+// newTargetSyncer is a variable so tests can replace it.
+var newTargetSyncer = func(logger *slog.Logger, cfg kt.Config, handler loki.EntryHandler, parser kt.MessageParser) (targetSyncer, error) {
+	t, err := kt.NewSyncer(logger, cfg, handler, parser)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 // Run implements component.Component.
@@ -109,6 +123,9 @@ func (c *Component) Run(ctx context.Context) error {
 			c.mut.Lock()
 			defer c.mut.Unlock()
 
+			if c.target == nil {
+				return
+			}
 			if err := c.target.Stop(); err != nil {
 				c.opts.Logger.Error("error while stopping azure_event_hubs target", "err", err)
 			}
@@ -137,8 +154,15 @@ func (c *Component) Update(args component.Arguments) error {
 		return err
 	}
 
+	if c.target != nil {
+		if err := c.target.Stop(); err != nil {
+			c.opts.Logger.Error("error while stopping azure_event_hubs target", "err", err)
+		}
+		c.target = nil
+	}
+
 	entryHandler := loki.NewEntryHandler(c.handler.Chan(), func() {})
-	t, err := kt.NewSyncer(c.opts.Logger, cfg, entryHandler, &parser.AzureEventHubsTargetMessageParser{
+	t, err := newTargetSyncer(c.opts.Logger, cfg, entryHandler, &parser.AzureEventHubsTargetMessageParser{
 		DisallowCustomMessages: newArgs.DisallowCustomMessages,
 	})
 	if err != nil {
